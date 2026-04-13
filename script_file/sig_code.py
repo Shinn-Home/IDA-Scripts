@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 import ida_kernwin
 import ida_bytes
 import ida_ua
