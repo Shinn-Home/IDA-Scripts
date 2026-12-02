@@ -48,6 +48,8 @@ DEFAULT_CONFIG = {
     "name": "table",
     "per_row": 16,
     "include_comment": True,
+    "mode": "code",
+    "string_nul": False,
 }
 
 _form = None
@@ -288,10 +290,27 @@ class SigForgeForm(ida_kernwin.PluginForm):
         # 第一行：选区信息 + 重新提取
         top = QtWidgets.QHBoxLayout()
         self.info = QtWidgets.QLabel(
-            "尚未提取。请在反汇编视图中选中若干行，然后点『重新提取』。"
+            "尚未提取。请在反汇编视图选中若干行，然后点『重新提取』。"
+            "（字符串模式可选中字符串行或引用字符串的指令）"
         )
         self.info.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         top.addWidget(self.info, 1)
+        top.addWidget(QtWidgets.QLabel("模式:"))
+        self.cb_mode = QtWidgets.QComboBox()
+        self.cb_mode.addItem("指令模式", "code")
+        self.cb_mode.addItem("字符串模式", "string")
+        try:
+            idx = self.cb_mode.findData(str(self._cfg.get("mode", "code")))
+            if idx >= 0:
+                self.cb_mode.setCurrentIndex(idx)
+        except Exception:
+            pass
+        self.cb_mode.setToolTip(
+            "指令模式：提取选中指令的机器码并自动通配操作数\n"
+            "字符串模式：提取选中字符串（或选中指令所引用的字符串）的字节"
+        )
+        self.cb_mode.currentIndexChanged.connect(self.on_mode_changed)
+        top.addWidget(self.cb_mode)
         btn_sel = QtWidgets.QPushButton("重新提取 (当前选中)")
         btn_sel.setToolTip("读取 IDA 反汇编/十六进制视图当前的标记选区")
         btn_sel.clicked.connect(self.on_reload_selection)
@@ -330,6 +349,15 @@ class SigForgeForm(ida_kernwin.PluginForm):
         self.cb_comment = QtWidgets.QCheckBox("C 注释含地址/汇编")
         self.cb_comment.setChecked(bool(self._cfg["include_comment"]))
         opts.addWidget(self.cb_comment)
+
+        opts.addSpacing(14)
+        self.cb_nul = QtWidgets.QCheckBox("字符串含结尾 00")
+        self.cb_nul.setChecked(bool(self._cfg.get("string_nul", False)))
+        self.cb_nul.setToolTip(
+            "仅字符串模式生效：勾选后把字符串结尾的 NUL（UTF-16 为 00 00）"
+            "也计入特征码"
+        )
+        opts.addWidget(self.cb_nul)
 
         opts.addStretch(1)
         self.btn_restore = QtWidgets.QPushButton("还原全部修改")
@@ -415,6 +443,7 @@ class SigForgeForm(ida_kernwin.PluginForm):
         self.ed_name.returnPressed.connect(self.on_options_changed)
         self.sp_per_row.valueChanged.connect(self.on_options_changed)
         self.cb_comment.stateChanged.connect(self.on_options_changed)
+        self._update_mode_widgets()
 
     # -- 数据装载 ----------------------------------------------------------
 
@@ -443,8 +472,16 @@ class SigForgeForm(ida_kernwin.PluginForm):
         self.load_selection(start_ea, end_ea)
 
     def load_selection(self, start_ea, end_ea):
+        string_mode = self._string_mode()
         try:
-            rows = core.extract_rows(start_ea, end_ea, max_rows=MAX_ROWS)
+            if string_mode:
+                rows = core.extract_string_rows(
+                    start_ea, end_ea,
+                    include_terminator=self.cb_nul.isChecked(),
+                    max_rows=MAX_ROWS,
+                )
+            else:
+                rows = core.extract_rows(start_ea, end_ea, max_rows=MAX_ROWS)
         except core.SigError as e:
             self.set_status("提取失败：%s" % e)
             QtWidgets.QMessageBox.warning(self.ctx, "SigForge", str(e))
@@ -455,20 +492,35 @@ class SigForgeForm(ida_kernwin.PluginForm):
             return
 
         if not rows:
-            self.set_status("选区中没有可解析的指令。")
+            self.set_status(
+                "选区中没有找到字符串。" if string_mode
+                else "选区中没有可解析的指令。"
+            )
             return
 
         self.rows = rows
         self.range = (start_ea, end_ea)
-        self.info.setText(
-            "范围 0x%X - 0x%X · %d 条指令 · %d 字节"
-            % (start_ea, end_ea, len(rows), sum(r.length for r in rows))
-        )
+        if string_mode:
+            self.info.setText(
+                "范围 0x%X - 0x%X · %d 条字符串 · %d 字节"
+                % (start_ea, end_ea, len(rows), sum(r.length for r in rows))
+            )
+        else:
+            self.info.setText(
+                "范围 0x%X - 0x%X · %d 条指令 · %d 字节"
+                % (start_ea, end_ea, len(rows), sum(r.length for r in rows))
+            )
         self._populate()
         self._refresh()
-        self.set_status(
-            "已提取，可直接编辑『特征码』列；右键有整行通配/还原等快捷操作。"
-        )
+        if string_mode:
+            status = "已提取字符串特征，可直接编辑『特征码』列。"
+            if len(rows) > 1:
+                status += "多行会拼成同一条特征码，导出前请只启用需要的那一行。"
+            self.set_status(status)
+        else:
+            self.set_status(
+                "已提取，可直接编辑『特征码』列；右键有整行通配/还原等快捷操作。"
+            )
 
     def _populate(self):
         t = self.table
@@ -632,6 +684,38 @@ class SigForgeForm(ida_kernwin.PluginForm):
 
     def on_options_changed(self, *args):
         self._refresh()
+
+    # -- 提取模式 ----------------------------------------------------------
+
+    def _mode(self):
+        try:
+            data = self.cb_mode.currentData()
+            return data if data in ("code", "string") else "code"
+        except Exception:
+            return "code"
+
+    def _string_mode(self):
+        return self._mode() == "string"
+
+    def _update_mode_widgets(self):
+        try:
+            self.cb_nul.setEnabled(self._string_mode())
+        except Exception:
+            pass
+
+    def on_mode_changed(self, *args):
+        self._update_mode_widgets()
+        if self.table is None:
+            return
+        if self._string_mode():
+            self.set_status(
+                "已切换为字符串模式：在反汇编/Hex 视图选中字符串，"
+                "或选中引用字符串的指令，然后点『重新提取』。"
+            )
+        else:
+            self.set_status(
+                "已切换为指令模式：在反汇编视图选中若干行后点『重新提取』。"
+            )
 
     # -- 右键菜单 ----------------------------------------------------------
 
@@ -845,6 +929,8 @@ class SigForgeForm(ida_kernwin.PluginForm):
                 "name": self._array_name(),
                 "per_row": int(self.sp_per_row.value()),
                 "include_comment": bool(self.cb_comment.isChecked()),
+                "mode": self._mode(),
+                "string_nul": bool(self.cb_nul.isChecked()),
             })
         except Exception:
             pass
@@ -976,6 +1062,7 @@ class SigForgePlugin(idaapi.plugin_t):
     help = (
         "在反汇编视图选中多行后运行：打开 SigForge 窗口，"
         "审核并修改每行特征码，再一键复制或导出 C 数组。"
+        "支持指令模式与字符串模式（提取字符串字面量字节）。"
     )
     wanted_name = "SigForge"
     wanted_hotkey = "Ctrl-Alt-S"

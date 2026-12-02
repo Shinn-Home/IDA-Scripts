@@ -151,8 +151,263 @@ def extract_rows(start_ea, end_ea, max_rows=0):
 
 
 # ---------------------------------------------------------------------------
-# 编辑文本 <-> tokens
+# 字符串特征提取
+#
+# 字符串模式把“字符串字面量”本身当作特征码：
+#   * 选区落在字符串数据行 / Hex 字节上 -> 直接取该字符串的字节
+#   * 选区落在指令上 -> 找出指令操作数里引用的字符串字面量
+# 只取编码后的原始字节（ASCII/UTF-8 或 UTF-16），不做大小写或别的变形，
+# 用户仍可在表格里手工加 ??。
 # ---------------------------------------------------------------------------
+
+MAX_STRING_SCAN = 4096
+
+
+def _decode_string_text(content, encoding):
+    """把字符串原始字节解成可显示文本（失败时替换不可打印字符）。"""
+    try:
+        if encoding == "UTF-16LE":
+            text = content.decode("utf-16-le", "replace")
+        elif encoding == "UTF-16BE":
+            text = content.decode("utf-16-be", "replace")
+        else:
+            text = content.decode("utf-8", "replace")
+    except Exception:
+        text = repr(content)
+    return text
+
+
+def string_label(content, encoding, limit=0):
+    """字符串模式的展示文本：只保留字符串内容。
+
+    不带地址、不带编码名、不加双引号；换行/制表/嵌入的 NUL 用转义写法
+    保持单行，避免破坏 C 注释的行结构。
+    """
+    text = _decode_string_text(content, encoding)
+    escaped = (
+        text.replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+        .replace("\x00", "\\x00")
+    )
+    if limit and len(escaped) > limit:
+        escaped = escaped[:limit] + "…"
+    return escaped
+
+
+def _detect_encoding_bytes(data):
+    """仅凭字节特征判断编码，返回 (encoding, bytes_per_unit)。
+
+    优先识别零字节间隔的 UTF-16；中文等非零间隔的 UTF-16 由 IDA
+    数据项长度在 extract_string_rows() 里校正。
+    """
+    if not data:
+        return "ASCII", 1
+    if len(data) >= 4:
+        if data[1] == 0 and data[3] == 0 and data[0] != 0 and data[2] != 0:
+            return "UTF-16LE", 2
+        if data[0] == 0 and data[2] == 0 and data[1] != 0 and data[3] != 0:
+            return "UTF-16BE", 2
+    return "ASCII", 1
+
+
+def scan_cstring_bytes(data, include_terminator=False, encoding=None):
+    """把一段原始字节按 C 字符串切成特征字节。
+
+    返回 (raw, content, tokens, encoding) 或 None（空字符串）。
+    raw 为实际参与特征码的字节（content 加上可选的结尾 0），
+    content 为不含结尾的字符串内容，encoding 为 ASCII/UTF-16LE/UTF-16BE。
+    """
+    if not data:
+        return None
+    data = bytes(data)
+    if encoding is None:
+        encoding, bpu = _detect_encoding_bytes(data)
+    else:
+        bpu = 2 if encoding.startswith("UTF-16") else 1
+    if bpu == 1:
+        idx = data.find(b"\x00")
+    else:
+        idx = -1
+        for i in range(0, len(data) - 1, 2):
+            if data[i] == 0 and data[i + 1] == 0:
+                idx = i
+                break
+    if idx == 0:
+        return None
+    if idx < 0:
+        content = data
+        term = b""
+    else:
+        content = data[:idx]
+        term = b"\x00" * bpu
+    if not content:
+        return None
+    tokens = list(content)
+    if include_terminator and term:
+        tokens.extend(list(term))
+    raw = bytes(content) + (term if include_terminator else b"")
+    return raw, bytes(content), tokens, encoding
+
+
+def extract_string_rows(start_ea, end_ea, include_terminator=False,
+                        max_rows=0, max_scan=MAX_STRING_SCAN):
+    """从选区提取字符串特征。
+
+    先收集选中范围内的字符串数据项；若选区是代码，再收集指令操作数
+    引用的字符串字面量；都没有时把选中字节当作裸字符串。
+
+    返回 Row 列表；max_rows > 0 时超过上限抛 SigError。
+    """
+    import ida_bytes
+    import ida_idaapi
+    import ida_nalt
+    import ida_ua
+
+    if start_ea >= end_ea:
+        return []
+
+    def flags_at(ea):
+        return ida_bytes.get_full_flags(ea)
+
+    def is_lit(ea):
+        if ea == ida_idaapi.BADADDR or ea <= 0:
+            return False
+        try:
+            return bool(ida_bytes.is_strlit(flags_at(ea)))
+        except Exception:
+            return False
+
+    targets = []
+    seen = set()
+
+    def add(ea):
+        if ea in seen or not is_lit(ea):
+            return
+        seen.add(ea)
+        targets.append(ea)
+
+    # 1) 选中范围内的字符串数据项（逐项走，支持一次选中多行字符串）
+    ea = ida_bytes.get_item_head(start_ea)
+    if ea == ida_idaapi.BADADDR:
+        ea = start_ea
+    while ea < end_ea:
+        add(ea)
+        nxt = ida_bytes.get_item_end(ea)
+        if nxt <= ea:
+            nxt = ea + 1
+        ea = nxt
+
+    # 2) 代码选区：指令操作数引用的字符串（lea/mov/push offset ...）
+    if ida_bytes.is_code(flags_at(start_ea)):
+        ea = start_ea
+        while ea < end_ea:
+            insn = ida_ua.insn_t()
+            ilen = ida_ua.decode_insn(insn, ea)
+            if ilen <= 0:
+                ea += 1
+                continue
+            for op in insn.ops:
+                if op.type == ida_ua.o_void:
+                    break
+                if op.type in (
+                    ida_ua.o_mem,
+                    ida_ua.o_displ,
+                    ida_ua.o_far,
+                    ida_ua.o_near,
+                ):
+                    add(op.addr)
+                elif op.type == ida_ua.o_imm:
+                    add(op.value)
+            ea += ilen
+
+    rows = []
+
+    def encoding_for(ea, data, is_strlit_item):
+        """strlit 数据项用 IDA 的字符串长度判断 8/16 位编码。"""
+        if is_strlit_item and data:
+            try:
+                size = ida_bytes.get_item_size(ea)
+            except Exception:
+                size = 0
+            if size >= 2:
+                try:
+                    l8 = ida_bytes.get_max_strlit_length(
+                        ea, ida_nalt.STRTYPE_C
+                    )
+                except Exception:
+                    l8 = 0
+                if l8 == size:
+                    return "ASCII"
+                if size % 2 == 0:
+                    try:
+                        l16 = ida_bytes.get_max_strlit_length(
+                            ea, ida_nalt.STRTYPE_C_16
+                        )
+                    except Exception:
+                        l16 = 0
+                    if l16 == size:
+                        enc, _bpu = _detect_encoding_bytes(data)
+                        if not enc.startswith("UTF-16"):
+                            enc = "UTF-16LE"
+                        return enc
+        enc, _bpu = _detect_encoding_bytes(data)
+        return enc
+
+    def append_row(ea, data, is_strlit_item):
+        if max_rows and len(rows) >= max_rows:
+            raise SigError(
+                "选区包含超过 %d 条字符串，请缩小选区后再试。" % max_rows
+            )
+        item_size = 0
+        if is_strlit_item:
+            try:
+                item_size = ida_bytes.get_item_size(ea)
+            except Exception:
+                item_size = 0
+        if item_size:
+            data = data[: min(len(data), max_scan, item_size)]
+        encoding = encoding_for(ea, data, is_strlit_item)
+        scanned = scan_cstring_bytes(
+            data, include_terminator, encoding=encoding
+        )
+        if scanned is None:
+            return
+        raw, content, tokens, encoding = scanned
+        rows.append(Row(
+            ea, len(tokens), raw, tokens,
+            string_label(content, encoding),
+            note="string",
+        ))
+
+    for ea in targets:
+        if max_rows and len(rows) >= max_rows:
+            raise SigError(
+                "选区包含超过 %d 条字符串，请缩小选区后再试。" % max_rows
+            )
+        end = ea + max_scan
+        if is_lit(ea):
+            try:
+                item_end = ida_bytes.get_item_end(ea)
+            except Exception:
+                item_end = 0
+            if item_end > ea:
+                end = min(end, item_end)
+        data = ida_bytes.get_bytes(ea, end - ea)
+        if data:
+            append_row(ea, bytes(data), is_lit(ea))
+
+    if rows:
+        return rows
+
+    # 3) 没有字符串字面量：若选区不是代码，把它当裸字符串
+    if not ida_bytes.is_code(flags_at(start_ea)):
+        length = min(end_ea - start_ea, max_scan)
+        data = ida_bytes.get_bytes(start_ea, length)
+        if data:
+            append_row(start_ea, bytes(data), False)
+
+    return rows
 
 _WILD_TOKENS = ("??", "?", "--", "**", "*", ".")
 
@@ -274,7 +529,12 @@ def build_c_array(rows, wildcard=0x91, name="table", per_row=16,
     if include_comment:
         out.append("/*")
         for r in rows:
-            out.append(("%X - %s" % (r.ea, r.disasm)).rstrip())
+            # 字符串行只写字符串内容：不带地址、编码名和引号
+            if getattr(r, "note", None) == "string":
+                text = (r.disasm or "").replace("*/", "* /")
+                out.append(text.rstrip())
+            else:
+                out.append(("%X - %s" % (r.ea, r.disasm)).rstrip())
         out.append("[ " + " ".join("%02X" % v for v in values) + " ]")
         out.append("*/")
 
