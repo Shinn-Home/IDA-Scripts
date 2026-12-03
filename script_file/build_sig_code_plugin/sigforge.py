@@ -206,6 +206,54 @@ def save_config(cfg):
 
 
 # ---------------------------------------------------------------------------
+# 表格辅助：让只读列也能选中 / 复制文本
+# ---------------------------------------------------------------------------
+
+class _CopyOnlyDelegate(QtWidgets.QStyledItemDelegate):
+    """双击单元格后用只读 QLineEdit 打开文本。
+
+    QTableWidget 的普通单元格只能整格选中，无法用光标拖选其中一部分字节。
+    用只读 QLineEdit 作为编辑器，既保持数据只读，又能拖选局部文本、
+    Ctrl+A / Ctrl+C，编辑结果不会写回模型。
+    """
+
+    def __init__(self, mono, parent=None):
+        QtWidgets.QStyledItemDelegate.__init__(self, parent)
+        self._mono = mono
+
+    def createEditor(self, parent, option, index):
+        editor = QtWidgets.QLineEdit(parent)
+        editor.setReadOnly(True)
+        editor.setFrame(False)
+        editor.setFont(self._mono)
+        return editor
+
+    def setEditorData(self, editor, index):
+        editor.setText(index.data(QtCore.Qt.DisplayRole) or "")
+        editor.selectAll()
+
+    def setModelData(self, editor, model, index):
+        # 只读浏览，不写回任何内容
+        pass
+
+
+class _SigTable(QtWidgets.QTableWidget):
+    """支持 Ctrl+C 复制当前单元格文本的表格。"""
+
+    def __init__(self, rows, cols, parent=None):
+        QtWidgets.QTableWidget.__init__(self, rows, cols, parent)
+        self.copy_current_cell = None
+
+    def keyPressEvent(self, event):
+        if event.matches(QtGui.QKeySequence.Copy):
+            handler = self.copy_current_cell
+            if handler is not None and handler():
+                event.accept()
+                return
+        QtWidgets.QTableWidget.keyPressEvent(self, event)
+
+
+# ---------------------------------------------------------------------------
 # 窗口
 # ---------------------------------------------------------------------------
 
@@ -369,10 +417,14 @@ class SigForgeForm(ida_kernwin.PluginForm):
         layout.addLayout(opts)
 
         # 主区：表格 + 预览
-        self.table = QtWidgets.QTableWidget(0, 6)
+        self.table = _SigTable(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["启用", "#", "地址", "原始机器码", "特征码（双击编辑）", "汇编"]
         )
+        self.table.copy_current_cell = self._copy_current_cell
+        self._copy_delegate = _CopyOnlyDelegate(self._mono, self.table)
+        self.table.setItemDelegateForColumn(self.COL_RAW, self._copy_delegate)
+        self.table.setItemDelegateForColumn(self.COL_DISASM, self._copy_delegate)
         self.table.verticalHeader().setVisible(False)
         self.table.setShowGrid(True)
         self.table.setWordWrap(False)
@@ -393,6 +445,11 @@ class SigForgeForm(ida_kernwin.PluginForm):
         self.table.setColumnWidth(self.COL_EA, 118)
         self.table.setColumnWidth(self.COL_RAW, 200)
         self.table.setColumnWidth(self.COL_SIG, 290)
+        _hdr_tip = "双击打开只读编辑器，可用光标拖选局部文本后 Ctrl+C 复制"
+        for _col in (self.COL_RAW, self.COL_DISASM):
+            _item = self.table.horizontalHeaderItem(_col)
+            if _item is not None:
+                _item.setToolTip(_hdr_tip)
 
         self.preview = QtWidgets.QPlainTextEdit()
         self.preview.setReadOnly(True)
@@ -556,9 +613,14 @@ class SigForgeForm(ida_kernwin.PluginForm):
 
                 raw_item = QtWidgets.QTableWidgetItem(r.raw_text)
                 raw_item.setFlags(
-                    QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable
+                    QtCore.Qt.ItemIsEnabled
+                    | QtCore.Qt.ItemIsSelectable
+                    | QtCore.Qt.ItemIsEditable
                 )
                 raw_item.setFont(self._mono)
+                raw_item.setToolTip(
+                    "双击打开只读编辑器，可拖选局部字节后 Ctrl+C 复制"
+                )
                 t.setItem(i, self.COL_RAW, raw_item)
 
                 sig_item = QtWidgets.QTableWidgetItem(core.render_tokens(r.tokens))
@@ -576,9 +638,14 @@ class SigForgeForm(ida_kernwin.PluginForm):
 
                 dis_item = QtWidgets.QTableWidgetItem(r.disasm)
                 dis_item.setFlags(
-                    QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable
+                    QtCore.Qt.ItemIsEnabled
+                    | QtCore.Qt.ItemIsSelectable
+                    | QtCore.Qt.ItemIsEditable
                 )
                 dis_item.setFont(self._mono)
+                dis_item.setToolTip(
+                    "双击打开只读编辑器，可拖选局部文本后 Ctrl+C 复制"
+                )
                 t.setItem(i, self.COL_DISASM, dis_item)
         for i in range(len(self.rows)):
             self._style_row(i)
@@ -733,6 +800,8 @@ class SigForgeForm(ida_kernwin.PluginForm):
         a_restore = menu.addAction("还原本行自动特征码")
         a_raw = menu.addAction("本行保留全部原始字节")
         a_copy = menu.addAction("复制本行特征码")
+        a_copy_raw = menu.addAction("复制本行原始机器码")
+        a_copy_dis = menu.addAction("复制本行汇编")
         a_paste = menu.addAction("从剪贴板粘贴特征码")
         menu.addSeparator()
         a_toggle = menu.addAction("取消启用本行" if r.enabled else "启用本行")
@@ -753,6 +822,16 @@ class SigForgeForm(ida_kernwin.PluginForm):
             text = core.render_tokens(r.tokens)
             if clipboard_write(text):
                 self.set_status("已复制第 %d 行特征码。" % (idx + 1))
+            else:
+                self.set_status("复制到剪切板失败。")
+        elif chosen is a_copy_raw:
+            if clipboard_write(r.raw_text):
+                self.set_status("已复制第 %d 行原始机器码。" % (idx + 1))
+            else:
+                self.set_status("复制到剪切板失败。")
+        elif chosen is a_copy_dis:
+            if clipboard_write(r.disasm):
+                self.set_status("已复制第 %d 行汇编。" % (idx + 1))
             else:
                 self.set_status("复制到剪切板失败。")
         elif chosen is a_paste:
@@ -842,6 +921,28 @@ class SigForgeForm(ida_kernwin.PluginForm):
         self.status.setText(text)
 
     # -- 导出 --------------------------------------------------------------
+
+    def _copy_current_cell(self):
+        """Ctrl+C：复制当前单元格文本（原始机器码 / 特征码 / 汇编列）。"""
+        item = self.table.currentItem()
+        if item is None:
+            return False
+        col = item.column()
+        names = {
+            self.COL_RAW: "原始机器码",
+            self.COL_SIG: "特征码",
+            self.COL_DISASM: "汇编",
+        }
+        if col not in names:
+            return False
+        text = item.text()
+        if not text:
+            return False
+        if clipboard_write(text):
+            self.set_status("已复制第 %d 行%s。" % (item.row() + 1, names[col]))
+        else:
+            self.set_status("复制到剪切板失败。")
+        return True
 
     def _copy(self, text, what):
         if not clipboard_write(text):
