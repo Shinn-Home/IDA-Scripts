@@ -1208,3 +1208,50 @@ class SigForgePlugin(idaapi.plugin_t):
 
 def PLUGIN_ENTRY():
     return SigForgePlugin()
+
+
+# ---------------------------------------------------------------------------
+# 原生 DLL 外壳入口
+#
+# SigForge64.dll（native/plugin.cpp）把本文件与 sigforge_core.py 内嵌进 DLL，
+# 加载时借助 IDA 自带 Python 执行它们，然后调用下面三个函数。
+# 这样界面/逻辑仍是一套 Python 代码，但对外只有一个 DLL 文件。
+# ---------------------------------------------------------------------------
+
+_native_plugin = None
+
+
+def native_init():
+    """DLL 在 IDA 界面就绪后调用：注册右键动作 + 弹窗钩子。"""
+    global _native_plugin
+    if _native_plugin is not None:
+        return True
+    plugin = SigForgePlugin()
+    try:
+        plugin.init()
+    except Exception as e:  # pragma: no cover - 仅初始化异常时
+        ida_kernwin.msg("[SigForge] native_init 失败: %s\n" % e)
+        return False
+    _native_plugin = plugin
+    return True
+
+
+def native_run():
+    """DLL 的插件菜单项 / 快捷键调用。"""
+    if QtWidgets is None:
+        ida_kernwin.msg("[SigForge] 未找到 PyQt5，无法显示窗口\n")
+        return False
+    show_window()
+    return True
+
+
+def native_term():
+    """DLL 卸载时清理动作与钩子。"""
+    global _native_plugin
+    if _native_plugin is not None:
+        try:
+            _native_plugin.term()
+        except Exception:
+            pass
+        _native_plugin = None
+    return True

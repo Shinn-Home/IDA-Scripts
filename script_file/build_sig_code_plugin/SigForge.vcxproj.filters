@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="源文件">
+      <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="头文件">
+      <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Python 源码">
+      <UniqueIdentifier>{1B6C7C1E-6D2E-4C6F-9A1B-3E5F7A9C2D11}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="构建脚本">
+      <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="plugin.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="embedded_py.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="sigforge.py">
+      <Filter>Python 源码</Filter>
+    </None>
+    <None Include="sigforge_core.py">
+      <Filter>Python 源码</Filter>
+    </None>
+    <None Include="mkembed.py">
+      <Filter>构建脚本</Filter>
+    </None>
+    <None Include="gen_embedded.bat">
+      <Filter>构建脚本</Filter>
+    </None>
+    <None Include="SigForge.props">
+      <Filter>构建脚本</Filter>
+    </None>
+  </ItemGroup>
+</Project>

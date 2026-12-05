@@ -3,6 +3,9 @@
 把原来的两步工作流（`1.sig_code_ex.py` 提取 → 手工改 AOB → `2.sig_to_c.py` 转 C 数组）
 合并成一个 IDA 插件窗口：**选中反汇编行 → 提取 → 人工审核/修改 → 一键复制或导出**。
 
+插件以 **单个 `SigForge64.dll`** 的形式发布：丢进 IDA 的 `plugins` 目录就能被自动
+识别；以后升级就是替换这一个 DLL，不需要命令行、不需要安装脚本、不需要额外的 .py 文件。
+
 支持两种提取模式：
 
 - **指令模式**：提取选中指令的机器码，自动通配立即数/位移/跳转目标（原有功能）。
@@ -11,40 +14,153 @@
 
 原来两个脚本保持原样未改动，仍可继续单独使用。
 
-## 文件
+---
 
-| 文件 | 作用 |
+## 一、安装：复制一个 DLL 就行
+
+**编译产物只有一个文件：`ida_sigcode\dist\SigForge64.dll`。** 不需要配套的 .py、
+不需要配置文件、不需要注册任何东西。
+
+1. 用 VS 编译一次（见下一节），或直接使用仓库里已编译好的
+   `ida_sigcode\dist\SigForge64.dll`；
+2. 把 **`SigForge64.dll`** 复制到：
+
+   ```
+   <IDA 安装目录>\plugins\
+   ```
+
+   本机就是 `E:\IDA\IDA Professional_9.1\plugins\`；
+3. **重启 IDA**（IDA 只在启动时扫描 `plugins` 目录）。
+
+装完在 `Edit > Plugins > SigForge`（快捷键 `Ctrl-Alt-S`）以及反汇编视图右键菜单里都能找到。
+
+**升级 = 用新的 `SigForge64.dll` 覆盖旧的，再重启 IDA。** 没有其他文件要同步。
+
+> 为什么一个 DLL 就够了：DLL 按 IDA 9.x 的约定导出 `plugin_t PLUGIN`（插件入口），
+> 两份 Python 源码在编译时被编进 DLL 的 `.rdata`；插件加载时它把这两段源码注册成
+> 模块，交给 IDA 自带的 IDAPython 执行，界面依旧是 PyQt5。
+> 也就是说：外壳是原生 DLL，逻辑和窗口还是原来那套 Python 代码，
+> 但**运行时完全不读磁盘上的 .py**。
+
+### 卸载
+
+删掉 `plugins\SigForge64.dll`，重启 IDA 即可。
+
+（早期版本用 `install.py` 复制 DLL / 清理旧 .py，现在插件只剩一个 DLL，
+安装就是一次文件复制，脚本已移除。）
+
+### 升级与版本：内嵌会不会以后升不动？
+
+不会。内嵌的只是**编译时的快照**，升级路径和普通原生插件一样，并且多给了一条
+“免编译热替换”的路子。三种情况分开看：
+
+| 场景 | 做法 | 是否需要重新编译 |
+| --- | --- | --- |
+| 改特征码提取逻辑/界面 | 改 `ida_sigcode\sigforge.py` / `ida_sigcode\sigforge_core.py` → VS 重新生成 → 覆盖 DLL → 重启 IDA | 需要 |
+| 只想临时验证一版脚本 | 建 `plugins\SigForge\` 放这两个 .py（或用环境变量 `SIGFORGE_SCRIPT_DIR` 指目录），插件会优先加载磁盘版本 | 不需要 |
+| IDA 大版本升级（9.2/10…） | 换对应版本的 SDK，重新编译 DLL（`plugin_t` ABI 由 IDA 版本决定，任何原生插件都一样） | 需要 |
+
+几个要点：
+
+- **怎么确认装的是哪一版**：每次启动 IDA，输出窗口会打印
+  `[SigForge] SigForge 1.1.0 (built Dec  5 2026 13:09:23) 已加载`，
+  并注明脚本来源是 `DLL 内嵌` 还是 `外部覆盖目录`；`SigForge64.dll!sigforge_build_tag()`
+  也返回同一串版本信息。改版本号就在 `ida_sigcode\plugin.cpp` 的 `SIGFORGE_VERSION`。
+- **覆盖 DLL 前要先退出 IDA**：DLL 被 IDA 加载后会一直被占用，运行中覆盖会报
+  “文件正在使用”。
+- **热替换目录是可选的**：没有 `plugins\SigForge\` 时就只用 DLL，行为和“单文件插件”
+  完全一致；有它时日志会明确写出“使用外部脚本”，不会悄悄改变来源。
+- **Python 侧兼容性**：DLL 是动态找 `python3*.dll`（PyGILState / PyRun_String 这些
+  稳定 ABI），所以 IDA 换 Python 3.10–3.13 不需要重编；只有 IDA 自身大版本升级才需要。
+
+> 补充一句术语：脚本不是以 Windows“资源（.rsrc）”形式塞进去的，而是
+> `const unsigned char[]` 编译进 `.rdata`；DLL 的依赖表里只有 `ida.dll` 和
+> `KERNEL32.dll`，没有任何“运行时去读某个文件”的代码路径。
+
+---
+
+## 二、用 Visual Studio 编译
+
+### 前提
+
+| 需要 | 说明 |
 | --- | --- |
-| `sigforge.py` | IDA 插件主体（窗口 UI + 插件注册 + 右键动作） |
-| `sigforge_core.py` | 提取与格式化的纯逻辑（可脱离 IDA 测试） |
-| `install.py` | 安装 / 卸载到 IDA 的 plugins 目录 |
-| `test_sigforge_core.py` | 核心逻辑自检，含与 `2.sig_to_c.py` 的逐字符一致性验证 |
+| Visual Studio 2022 | 安装“使用 C++ 的桌面开发”工作负载（含 v143 工具集） |
+| IDA 9.1 的 SDK | `https://github.com/HexRaysSA/ida-sdk` 的 `v9.1.0-release` 分支，目录里要有 `src\include\ida.hpp` |
+| Python 3（可选） | 仅用于编译前自动把 `.py` 内嵌进头文件；没有也能编译（沿用已生成的头文件） |
 
-## 安装
+本机 SDK 放在 `E:\2026_DrvProject\tools\ida-sdk-9.1`，工程已默认指向它。
 
-用 IDA 自带的 Python 运行安装脚本（无需系统 Python）：
+### 步骤
+
+1. 双击 **`ida_sigcode\SigForge.sln`** 用 VS 打开；
+2. 顶部配置选 **Release | x64**；
+3. `Ctrl+Shift+B` 生成解决方案；
+4. 产物：**`ida_sigcode\dist\SigForge64.dll`**（Debug 配置输出到
+   `ida_sigcode\dist\debug\`，不会覆盖它）；中间文件在 `ida_sigcode\build\`。
+
+### SDK 路径怎么改
+
+按以下顺序生效（改一处即可）：
+
+1. 环境变量 `IDASDK`；
+2. `ida_sigcode\SigForge.props` 里列出的常见路径（存在就自动选用）；
+3. VS 里改：项目属性 → 用户宏 → `IDASDK`。
+
+路径不对时编译会直接报错并提示“找不到 IDASDK”，不会出现莫名其妙的链接错误。
+
+### 改了 .py 之后
+
+窗口和逻辑都在 `ida_sigcode\sigforge.py` / `ida_sigcode\sigforge_core.py` 里，
+改完重新生成即可 —— VS 每次编译前会自动执行 `ida_sigcode\gen_embedded.bat`，
+把两份脚本重新内嵌成 `ida_sigcode\embedded_py.h`（内容没变化时不会改写文件，
+因此不会每次全量重编）。该脚本优先用 `py -3` / `python`，找不到时退回 IDA
+自带的 `python311\python.exe`。
+
+也可以手工刷新：
 
 ```bat
-"D:\Tools\IDA Professional 9.1A\IDA Professional 9.1\python311\python.exe" install.py
+ida_sigcode\gen_embedded.bat
 ```
 
-安装脚本会把：
+---
 
-- `sigforge.py` 复制到 `…\IDA Professional 9.1\plugins\`
-- `sigforge_core.py` 复制到 `…\IDA Professional 9.1\plugins\sigforge_lib\`
-  （放子目录是为了避免 IDA 把核心模块当成插件扫描、启动时刷一条
-  `undefined function PLUGIN_ENTRY` 的提示）
+## 三、目录结构
 
-**装完重启 IDA**。如果 IDA 不在默认路径，用 `--ida "你的 IDA 目录"` 或设环境变量 `IDA_DIR`。
-
-其他用法：
-
-```bat
-python.exe install.py --link     :: 硬链接（同在 D 盘时改源码免重复安装）
-python.exe install.py --remove   :: 卸载
+```
+build_sig_code_plugin/
+├─ ida_sigcode/                 ← 整个工程（源码 + VS 工程 + 编译输出）都在这里
+│  ├─ SigForge.sln              解决方案（Release|x64、Debug|x64）
+│  ├─ SigForge.vcxproj          工程：编译 plugin.cpp
+│  ├─ SigForge.vcxproj.filters  源文件分组
+│  ├─ SigForge.props            公共属性表：IDASDK 路径、SDK 存在性检查
+│  ├─ plugin.cpp                DLL 外壳：导出 PLUGIN，转发 init/run/term 给 Python
+│  ├─ sigforge.py               IDA 插件主体（窗口 UI + 插件注册 + 右键动作）
+│  ├─ sigforge_core.py          提取与格式化的纯逻辑
+│  ├─ embedded_py.h             生成物：上面两个 .py 的字节数组（已提交，编译前自动刷新）
+│  ├─ mkembed.py                生成 embedded_py.h
+│  ├─ gen_embedded.bat          预生成事件调用的批处理
+│  ├─ build/                    VS 中间目录（可随时删）
+│  └─ dist/                     ★ 编译输出
+│     ├─ SigForge64.dll         ← 复制到 IDA\plugins 就是安装/升级
+│     └─ debug/                 只有编译 Debug 配置时才有
+├─ README.md
+└─ .gitignore
 ```
 
-## 使用
+工程里只有两个 Python 源文件（`sigforge.py` / `sigforge_core.py`）和两个构建脚本
+（`mkembed.py` / `gen_embedded.bat`），没有测试或自检类脚手架。
+
+`sigforge.py` / `sigforge_core.py` 是工程的**子资源**：编译时被 `mkembed.py`
+内嵌进 DLL，运行时不落地、也不需要随插件分发；`plugins\` 目录里除
+`SigForge64.dll` 之外不需要存在任何 .py。
+
+`ida_sigcode\build\` 是 VS 的中间目录，可以随时删；`ida_sigcode\dist\debug\`
+只有编译 Debug 配置时才会产生，Release 产物固定是 `ida_sigcode\dist\SigForge64.dll`。
+
+---
+
+## 四、界面与用法
 
 1. 在反汇编视图里选中若干行（鼠标拖选 / Shift 选，形成标记区间）。
    窗口左上角的「模式」下拉框决定提取方式：
@@ -109,8 +225,6 @@ static unsigned char table[] = {
 };
 ```
 
-
-
 ### 行右键菜单
 
 - 本行全部通配 (??) / 还原本行自动特征码 / 本行保留全部原始字节
@@ -138,7 +252,7 @@ static unsigned char table[] = {
 - 底部统计：启用行数 / 总行数 / 字节数 / 通配处数。
 - 你改过特征码后又换了选区或点「重新提取」，会先弹窗确认，不会静默丢修改。
 
-## 导出样例
+## 五、导出样例
 
 ```c
 /*
@@ -156,7 +270,7 @@ static unsigned char table[] = {
 - 这些设置（含提取模式与「字符串含结尾 00」）在关窗时写入
   `%APPDATA%\SigForge\config.json`，下次沿用。
 
-## 提取规则
+## 六、提取规则
 
 指令模式与 `1.sig_code_ex.py` 完全一致：对有 `offb`/`offo` 偏移的操作数
 （立即数、直接内存引用、远/近地址、位移、寄存器间接寻址），从该偏移开始
@@ -165,29 +279,49 @@ static unsigned char table[] = {
 字符串模式不产生通配：特征码就是字符串本身的编码字节，可勾选是否包含结尾
 NUL。需要放宽的位置（例如可变字符）再双击改成 `??`。
 
-## 自检
+---
 
-```bat
-python311\python.exe -I test_sigforge_core.py
-```
+## 七、验证装好了没
 
-覆盖编辑语法解析、AOB / bytes+mask / 清单格式、无效行拦截、字符串字节扫描
-（ASCII / UTF-16 / 结尾 NUL），以及与 `2.sig_to_c.py` 输出的逐字符一致性。
+不需要额外的自检脚本，两个办法：
 
-## 常见问题
+1. **看日志**：启动 IDA，输出窗口应出现
+   ```
+   [SigForge] SigForge 1.1.0 (built <编译时间>) 已加载
+   [SigForge] SigForge 1.1.0 (...) 已就绪（脚本来源：DLL 内嵌）
+   ```
+   第二行只在 Python 侧初始化成功时打印；没有第二行说明 IDAPython 有问题。
 
-- **装完没出现**：IDA 只在启动时扫描 plugins 目录，必须重启 IDA。
-- **快捷键冲突**：`sigforge.py` 顶部 `wanted_hotkey = "Ctrl-Alt-S"` 可改，
-  或删成空字符串后到 `Options > Shortcuts` 自己分配。
-- **改了插件源码**：重新跑一次 `install.py` 再重启 IDA（`--link` 模式可省掉复制）。
+2. **在 IDA 的 Python 控制台里直接问 DLL 要版本**：
+   ```python
+   import ctypes, os, ida_kernwin
+   dll = os.path.join(os.path.dirname(os.path.dirname(ida_kernwin.__file__)),
+                      "plugins", "SigForge64.dll")
+   lib = ctypes.WinDLL(dll)
+   lib.sigforge_build_tag.restype = ctypes.c_char_p
+   print(lib.sigforge_build_tag())      # 能打印出版本串 = DLL 已加载且可调用
+   print(lib.sigforge_selftest())       # 1 = 内嵌脚本执行成功、动作已注册
+   ```
+
+---
+
+## 八、常见问题
+
+- **DLL 放进去没出现**：IDA 只在启动时扫描 `plugins` 目录，必须重启 IDA；
+  另外确认放的是 64 位 DLL（IDA 9.x 只有 64 位版本），且文件名保持 `SigForge64.dll`。
+- **菜单项在，但窗口不出来**：需要 IDAPython 可用（IDA 自带，确保没被设置关掉）。
+  日志里会有 `[SigForge]` 开头的提示。
+- **右键菜单没有这一项**：该动作只挂在反汇编视图（`BWN_DISASM`）上。
+- **和旧的 .py 版同时存在**：两者会抢同一个动作 ID（`sigforge:extract`）。
+  请手动把 `plugins\sigforge.py` / `plugins\sigforge_core.py` 删掉或改名成 `.bak`。
+- **快捷键冲突**：`Ctrl-Alt-S` 由 `ida_sigcode\plugin.cpp` 里的 `wanted_hotkey` 决定
+  （DLL 版不再读 `sigforge.py` 里的同名变量），要改就改 `plugin.cpp` 后重新编译；
+  也可以到 `Options > Shortcuts` 里另分配。
+- **改了插件却像没生效**：先确认 `ida_sigcode\embedded_py.h` 的时间戳跟着变了
+  （也就是编译前的预生成事件确实跑了），再重启 IDA —— DLL 是被 IDA 加载进进程的，
+  不会热更新。
 - **窗口变回标签页**：窗口是走 `plgform_show` + `WOPN_DP_FLOATING` 创建的独立浮窗；
   首次创建自动给 1180×720 并居中，之后按你调整的大小/位置弹出。
 - **选区太大**：单次最多 20000 条指令，超出会提示缩小选区。
 - **剪贴板**：Windows 下用 Win32 API 写入（IDA 里的 Qt 剪贴板连续写入会丢所有权，
   已实测规避），非 Windows 回退 Qt。
-
-## x64dbg 版插件
-
-同功能的 x64dbg 插件（`SigForge.dp32` / `SigForge.dp64`）在 `x64dbg\` 目录下，
-安装、使用与构建说明见 `x64dbg\README.md`。工作流一致：反汇编选区 → Ctrl+Alt+S →
-独立窗口人工校准 → 一键复制 C 数组 / AOB / bytes+mask / 清单。
